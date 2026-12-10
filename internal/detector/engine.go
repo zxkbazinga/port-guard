@@ -48,9 +48,10 @@ type Alert struct {
 
 // ipState 保存单个源 IP 的滑动窗口数据。
 type ipState struct {
-	hits       *list.List // []hit{ts, port}
+	hits       *list.List // []hit{ts, port} 短窗口（默认 60 秒）
 	ports      map[int]int
 	loginFails *list.List // []time.Time，登录失败独立窗口
+	slowHits   *list.List // []time.Time，慢速爆破长窗口（分钟级）
 	lastAlert  time.Time
 	alertRule  string
 }
@@ -94,13 +95,20 @@ func (e *Engine) Feed(o Observation) bool {
 	e.mu.Lock()
 	state, ok := e.states[o.IP]
 	if !ok {
-		state = &ipState{hits: list.New(), ports: make(map[int]int), loginFails: list.New()}
+		state = &ipState{hits: list.New(), ports: make(map[int]int), loginFails: list.New(), slowHits: list.New()}
 		e.states[o.IP] = state
 	}
 	if state.loginFails == nil {
 		state.loginFails = list.New()
 	}
+	if state.slowHits == nil {
+		state.slowHits = list.New()
+	}
 	state.hits.PushBack(hit{ts: o.TS, port: o.Port, kind: o.Kind})
+	// 所有连接类观测都进慢速长窗口（登录失败同理），用于低频持续爆破统计。
+	if o.Kind == KindConn || o.Kind == KindShortConn || o.Kind == KindLoginFail {
+		state.slowHits.PushBack(o.TS)
+	}
 	if o.Port > 0 {
 		state.ports[o.Port]++
 	}
@@ -150,6 +158,16 @@ func (e *Engine) evaluate(ip string, state *ipState, o Observation, th config.Th
 		}
 	}
 
+	// 慢速爆破长窗口：先清理过期时间戳，再统计窗口内累计连接数。
+	slowCount := 0
+	if th.SlowConn > 0 && th.SlowWindow > 0 {
+		slowCutoff := now.Add(-time.Duration(th.SlowWindow) * time.Second)
+		for front := state.slowHits.Front(); front != nil && front.Value.(time.Time).Before(slowCutoff); front = state.slowHits.Front() {
+			state.slowHits.Remove(front)
+		}
+		slowCount = state.slowHits.Len()
+	}
+
 	// 登录失败用独立窗口统计（默认 5 分钟），与 SYN 的 60 秒窗口解耦
 	if th.LoginFailEnabled && o.Kind == KindLoginFail {
 		loginCutoff := now.Add(-time.Duration(th.LoginFailWindow) * time.Second)
@@ -187,6 +205,11 @@ func (e *Engine) evaluate(ip string, state *ipState, o Observation, th config.Th
 		result = &Alert{IP: ip, Rule: "conn_rate", Reason: "连接频率异常",
 			Detail:   "窗口内新建连接数超过阈值",
 			Evidence: "conn=" + strconv.Itoa(connCount) + "/" + strconv.Itoa(th.ConnRate)}
+	case th.SlowConn > 0 && slowCount >= th.SlowConn:
+		result = &Alert{IP: ip, Rule: "slow_brute", Reason: "慢速持续爆破行为",
+			Detail: "较长时间窗口内累积大量连接（低频慢速爆破特征）",
+			Evidence: "slow_conn=" + strconv.Itoa(slowCount) + "/" + strconv.Itoa(th.SlowConn) +
+				" in " + strconv.Itoa(th.SlowWindow) + "s"}
 	}
 
 	if result != nil {
@@ -197,6 +220,9 @@ func (e *Engine) evaluate(ip string, state *ipState, o Observation, th config.Th
 		state.ports = make(map[int]int)
 		if result.Rule == "login_brute" {
 			state.loginFails.Init()
+		}
+		if result.Rule == "slow_brute" && state.slowHits != nil {
+			state.slowHits.Init()
 		}
 	}
 	return result
@@ -210,7 +236,11 @@ func (e *Engine) janitor() {
 		e.mu.Lock()
 		cutoff := time.Now().Add(-30 * time.Minute)
 		for ip, state := range e.states {
-			if state.lastAlert.Before(cutoff) && (state.hits.Len() == 0 || state.hits.Back().Value.(hit).ts.Before(cutoff)) {
+			// 短窗口、慢速长窗口、登录失败窗口都过期且长时间无告警才回收。
+			hitsStale := state.hits.Len() == 0 || state.hits.Back().Value.(hit).ts.Before(cutoff)
+			slowStale := state.slowHits == nil || state.slowHits.Len() == 0 || state.slowHits.Back().Value.(time.Time).Before(cutoff)
+			loginStale := state.loginFails == nil || state.loginFails.Len() == 0 || state.loginFails.Back().Value.(time.Time).Before(cutoff)
+			if state.lastAlert.Before(cutoff) && hitsStale && slowStale && loginStale {
 				delete(e.states, ip)
 			}
 		}

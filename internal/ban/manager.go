@@ -5,6 +5,7 @@ package ban
 import (
 	"context"
 	"log/slog"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -21,9 +22,11 @@ type Manager struct {
 	log    *slog.Logger
 	store  *store.Store
 	notify *notify.Notifier
-	mu     sync.Mutex
-	cancel context.CancelFunc
-	banned atomic.Uint64
+	// onEscalated 在累进封禁确定时长后回调，用于覆盖代理本地封禁的时长。
+	onEscalated func(ip string, minutes int)
+	mu          sync.Mutex
+	cancel      context.CancelFunc
+	banned      atomic.Uint64
 }
 
 func New(cfg *config.Config, log *slog.Logger, s *store.Store) *Manager {
@@ -41,7 +44,7 @@ func (m *Manager) Start() {
 	go m.expiryLoop(ctx)
 }
 
-// HandleAlert 处理检测引擎的告警：校验白名单 → 写本地封禁 → 记录事件。
+// HandleAlert 处理检测引擎的告警：校验白名单 → 计算累进时长 → 写本地封禁 → 记录事件。
 func (m *Manager) HandleAlert(a detector.Alert) {
 	if m.cfg.IsProtected(a.IP) {
 		m.log.Debug("告警 IP 在保护名单中，跳过封禁", "ip", a.IP)
@@ -51,30 +54,66 @@ func (m *Manager) HandleAlert(a detector.Alert) {
 		m.log.Debug("IP 已在封禁中，跳过重复封禁", "ip", a.IP)
 		return
 	}
-	minutes := m.cfg.BanMinutes()
+
+	minutes, violation := m.decideMinutes(a.IP)
 	now := time.Now()
 	_ = m.store.UpsertBan(store.Ban{
 		IP: a.IP, Reason: a.Reason + " (" + a.Rule + ")",
 		CreatedAt: now.Unix(), ExpiresAt: now.Add(time.Duration(minutes) * time.Minute).Unix(),
 		Duration: minutes, Source: a.Rule, RuleID: "", Active: true,
 	})
+	suffix := ""
+	if violation > 1 {
+		suffix = "（第 " + strconv.Itoa(violation) + " 次违规，累进加重）"
+	}
 	_ = m.store.AddEvent(store.Event{
 		Type: "attack", IP: a.IP, Port: a.Port, Protocol: a.Proto,
 		Reason: a.Reason, Detail: a.Evidence,
-		Action: "封禁 " + time.Duration(minutes).String() + " (本地代理)",
+		Action: "封禁 " + time.Duration(minutes).String() + " (本地代理)" + suffix,
 	})
 	m.banned.Add(1)
-	m.sendNotice(a.IP, a.Reason, a.Rule, a.Port, a.Proto, minutes, "attack")
+	m.sendNotice(a.IP, a.Reason, a.Rule, a.Port, a.Proto, minutes, "attack", violation)
+
+	// 累进后的时长同步到代理的即时封禁表，否则本地封禁仍是基础时长
+	// （告警回调里 proxy.Block 用的是默认时长，这里用累进后的时长覆盖延长）。
+	if m.onEscalated != nil && violation > 1 {
+		m.onEscalated(a.IP, minutes)
+	}
 }
 
+// decideMinutes 根据累进配置算出本次应封禁的分钟数与累计违规次数。
+// 关闭累进或基础时长为 0（永久）时不做阶梯递增。
+func (m *Manager) decideMinutes(ip string) (minutes, violation int) {
+	esc := m.cfg.EscalationSettings()
+	if !esc.Enabled || esc.BaseMinutes <= 0 {
+		return esc.BaseMinutes, 1
+	}
+	count, err := m.store.BumpOffender(ip, esc.ResetHours)
+	if err != nil {
+		m.log.Warn("累计违规次数写入失败，按基础时长封禁", "ip", ip, "err", err)
+		return esc.BaseMinutes, 1
+	}
+	if count < 1 {
+		count = 1
+	}
+	idx := count - 1
+	if idx >= len(esc.Steps) {
+		idx = len(esc.Steps) - 1
+	}
+	return esc.Steps[idx], count
+}
+
+// SetEscalationHook 设置累进时长确定后同步代理本地封禁的回调（须在处理告警前调用）。
+func (m *Manager) SetEscalationHook(fn func(ip string, minutes int)) { m.onEscalated = fn }
+
 // sendNotice 只在封禁已落库后触发，通知失败不影响封禁本身。
-func (m *Manager) sendNotice(ip, reason, rule string, port int, proto string, minutes int, source string) {
+func (m *Manager) sendNotice(ip, reason, rule string, port int, proto string, minutes int, source string, violation int) {
 	if m.notify == nil {
 		return
 	}
 	m.notify.Ban(notify.BanInfo{
 		IP: ip, Reason: reason, Rule: rule, Port: port, Proto: proto,
-		Minutes: minutes, Source: source,
+		Minutes: minutes, Source: source, ViolationCount: violation,
 	})
 }
 
@@ -98,7 +137,7 @@ func (m *Manager) ManualBan(ip string, minutes int, reason string) error {
 		Action: "手工封禁 " + time.Duration(minutes).String()}); err != nil {
 		return err
 	}
-	m.sendNotice(ip, reason, "", 0, "", minutes, "manual")
+	m.sendNotice(ip, reason, "", 0, "", minutes, "manual", 1)
 	return nil
 }
 
@@ -108,6 +147,9 @@ func (m *Manager) Unban(ip string) error {
 	if err != nil {
 		return err
 	}
+	// 无论封禁记录是否存在都清零累进计数：封禁可能已到期被清理，
+	// 但计数仍在，手工解封应给一次"改过"机会。
+	_ = m.store.ResetOffender(ip)
 	if b == nil {
 		return nil
 	}

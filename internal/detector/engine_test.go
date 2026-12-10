@@ -205,3 +205,45 @@ func TestSyslogAlert(t *testing.T) {
 		t.Fatalf("期望 syslog，实际 %s", alerts[0].Rule)
 	}
 }
+
+// TestSlowBruteForce 验证慢速爆破长窗口：连接间隔超过短窗口（60 秒），
+// 短窗口规则（conn_rate/port_scan）不会触发，但长窗口累计达到阈值时命中 slow_brute。
+func TestSlowBruteForce(t *testing.T) {
+	var alerts []Alert
+	eng, cfg := testEngine(t, &alerts)
+	if err := cfg.Update(map[string]any{"slow_window_seconds": 600, "slow_conn_threshold": 5}); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now()
+	// 每次间隔 70 秒 > 短窗口 60 秒，短窗口内最多 1 个连接，不会触发 conn_rate。
+	const ip = "45.33.32.156"
+	for i := 0; i < 5; i++ {
+		eng.Feed(Observation{Kind: KindConn, IP: ip, Port: 22, Proto: "tcp",
+			TS: now.Add(time.Duration(i) * 70 * time.Second)})
+	}
+	if len(alerts) != 1 {
+		t.Fatalf("期望 1 条慢速爆破告警，实际 %d", len(alerts))
+	}
+	if alerts[0].Rule != "slow_brute" {
+		t.Fatalf("期望 slow_brute，实际 %s", alerts[0].Rule)
+	}
+	if alerts[0].IP != ip {
+		t.Fatalf("IP 错误: %s", alerts[0].IP)
+	}
+}
+
+// TestSlowBruteDisabled 验证慢速阈值 0（默认关闭）时不会误报慢速连接。
+func TestSlowBruteDisabled(t *testing.T) {
+	var alerts []Alert
+	eng, _ := testEngine(t, &alerts)
+	now := time.Now()
+	for i := 0; i < 6; i++ {
+		eng.Feed(Observation{Kind: KindConn, IP: "45.33.32.157", Port: 22,
+			TS: now.Add(time.Duration(i) * 70 * time.Second)})
+	}
+	for _, a := range alerts {
+		if a.Rule == "slow_brute" {
+			t.Fatal("默认关闭慢速规则时不应产生 slow_brute 告警")
+		}
+	}
+}

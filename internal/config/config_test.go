@@ -190,3 +190,79 @@ func TestProxyPortRangeClamp(t *testing.T) {
 		t.Fatalf("期望自定义端口池 [22310,22320]，实际 [%d,%d]", start, end)
 	}
 }
+
+// TestEscalationSettings 验证累进阶梯解析：乱序自动升序、去重、非法值剔除，
+// 且始终以基础封禁时长作为第一级。
+func TestEscalationSettings(t *testing.T) {
+	cfg := newTestConfig(t)
+	// 默认：启用、阶梯含基础时长、重置 24 小时
+	e := cfg.EscalationSettings()
+	if !e.Enabled {
+		t.Fatal("累进封禁默认应启用")
+	}
+	want := []int{30, 60, 240, 1440}
+	if len(e.Steps) != len(want) {
+		t.Fatalf("默认阶梯长度 = %d, want %d (%v)", len(e.Steps), len(want), e.Steps)
+	}
+	for i := range want {
+		if e.Steps[i] != want[i] {
+			t.Errorf("默认阶梯[%d] = %d, want %d", i, e.Steps[i], want[i])
+		}
+	}
+	if e.ResetHours != 24 {
+		t.Errorf("默认重置小时 = %d, want 24", e.ResetHours)
+	}
+
+	// 乱序 + 重复 + 非法值，应升序去重并把基础时长放在首位
+	if err := cfg.Update(map[string]any{
+		"ban_duration_minutes":       20,
+		"ban_escalation_steps":       "120, 20, 60, abc, 60, 0, -5",
+		"ban_escalation_reset_hours": 0,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	e = cfg.EscalationSettings()
+	want2 := []int{20, 60, 120}
+	if len(e.Steps) != len(want2) {
+		t.Fatalf("阶梯 = %v, want %v", e.Steps, want2)
+	}
+	for i := range want2 {
+		if e.Steps[i] != want2[i] {
+			t.Errorf("阶梯[%d] = %d, want %d", i, e.Steps[i], want2[i])
+		}
+	}
+	if e.BaseMinutes != 20 {
+		t.Errorf("基础时长 = %d, want 20", e.BaseMinutes)
+	}
+	if e.ResetHours != 30*24 { // 0 表示永不重置，兜底为 30 天
+		t.Errorf("重置小时兜底 = %d, want %d", e.ResetHours, 30*24)
+	}
+}
+
+// TestSlowWindowNormalize 验证慢速窗口与阈值 0 关闭语义，以及新字段的 Web 保存生效。
+func TestSlowWindowNormalize(t *testing.T) {
+	cfg := newTestConfig(t)
+	// 默认：窗口 600、阈值 0（关闭）
+	th := cfg.Thresholds()
+	if th.SlowWindow != 600 || th.SlowConn != 0 {
+		t.Fatalf("默认慢速窗口 = %d/%d, want 600/0", th.SlowWindow, th.SlowConn)
+	}
+	// 开启阈值但窗口过小，应被夹回默认 600
+	if err := cfg.Update(map[string]any{"slow_window_seconds": 5, "slow_conn_threshold": 30,
+		"max_conns_per_ip": 8, "passthrough_check_enabled": false}); err != nil {
+		t.Fatal(err)
+	}
+	th = cfg.Thresholds()
+	if th.SlowWindow != 600 {
+		t.Errorf("过小窗口应夹回 600, got %d", th.SlowWindow)
+	}
+	if th.SlowConn != 30 {
+		t.Errorf("慢速阈值 = %d, want 30", th.SlowConn)
+	}
+	if cfg.MaxConnsPerIP() != 8 {
+		t.Errorf("并发上限 = %d, want 8", cfg.MaxConnsPerIP())
+	}
+	if cfg.PassthroughCheckEnabled() {
+		t.Error("passthrough_check_enabled 关闭应生效")
+	}
+}

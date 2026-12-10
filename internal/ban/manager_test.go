@@ -82,3 +82,82 @@ func TestNewBanNotifies(t *testing.T) {
 		t.Fatalf("应恰好发送 2 条通知（新封禁 + 手工封禁），实际 %d", got)
 	}
 }
+
+// TestEscalationDurations 验证累进封禁：同一 IP 连续违规时长按阶梯递增，
+// 计数跨 Manager 重建（模拟容器重启）保持，手工解封后清零。
+func TestEscalationDurations(t *testing.T) {
+	s, err := store.Open(filepath.Join(t.TempDir(), "escalate.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	cfg, err := config.New(s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+	const ip = "203.0.113.77"
+
+	m := New(cfg, log, s)
+	want := []int{30, 60, 240, 1440, 1440} // 第 5 次起固定在最长一级
+	for i, expected := range want {
+		minutes, violation := m.decideMinutes(ip)
+		if minutes != expected {
+			t.Errorf("第 %d 次违规时长 = %d, want %d", i+1, minutes, expected)
+		}
+		if violation != i+1 {
+			t.Errorf("第 %d 次违规次数 = %d, want %d", i+1, violation, i+1)
+		}
+	}
+
+	// 模拟容器重启：用同一个库重建 Manager，计数应延续
+	m2 := New(cfg, log, s)
+	minutes, violation := m2.decideMinutes(ip)
+	if minutes != 1440 || violation != 6 {
+		t.Errorf("重启后第 6 次 = %d 分钟/第 %d 次, want 1440/6", minutes, violation)
+	}
+
+	// 手工解封清零后，下次违规回到第一级
+	if err := m2.Unban(ip); err != nil {
+		t.Fatal(err)
+	}
+	minutes, violation = m2.decideMinutes(ip)
+	if minutes != 30 || violation != 1 {
+		t.Errorf("解封后 = %d 分钟/第 %d 次, want 30/1", minutes, violation)
+	}
+}
+
+// TestEscalationDisabledUsesBase 验证关闭累进、或基础时长为 0（永久）时不做阶梯。
+func TestEscalationDisabledUsesBase(t *testing.T) {
+	s, err := store.Open(filepath.Join(t.TempDir(), "escalate-off.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	cfg, err := config.New(s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+	m := New(cfg, log, s)
+
+	if err := cfg.Update(map[string]any{"ban_escalation_enabled": false}); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 3; i++ {
+		mins, v := m.decideMinutes("198.51.100.9")
+		if mins != 30 || v != 1 {
+			t.Errorf("关闭累进后 = %d/%d, want 30/1", mins, v)
+		}
+	}
+
+	if err := cfg.Update(map[string]any{"ban_escalation_enabled": true, "ban_duration_minutes": 0}); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 3; i++ {
+		mins, v := m.decideMinutes("198.51.100.10")
+		if mins != 0 || v != 1 {
+			t.Errorf("永久封禁时 = %d/%d, want 0/1", mins, v)
+		}
+	}
+}

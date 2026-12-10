@@ -37,6 +37,69 @@
     "max": 9999
   },
   {
+    "attrname": "PG_BAN_ESCALATION_ENABLED",
+    "label": {
+      "en": "Enable progressive ban escalation (1/0)",
+      "zh": "启用累进封禁（1/0，反复违规逐级加重）"
+    },
+    "type": "integer",
+    "scope": "environment",
+    "required": false,
+    "default": 1,
+    "min": 0,
+    "max": 1
+  },
+  {
+    "attrname": "PG_BAN_ESCALATION_STEPS",
+    "label": {
+      "en": "Ban escalation steps in minutes (comma separated)",
+      "zh": "累进封禁阶梯（分钟，逗号分隔，如 30,60,240,1440）"
+    },
+    "type": "string",
+    "scope": "environment",
+    "required": false,
+    "default": "30,60,240,1440"
+  },
+  {
+    "attrname": "PG_BAN_ESCALATION_RESET_H",
+    "label": {
+      "en": "Hours without violations before resetting escalation counter",
+      "zh": "累进计数重置时长（小时，0=永不重置）"
+    },
+    "type": "integer",
+    "scope": "environment",
+    "required": false,
+    "default": 24,
+    "min": 0,
+    "max": 8760
+  },
+  {
+    "attrname": "PG_MAX_CONNS_PER_IP",
+    "label": {
+      "en": "Max concurrent connections per IP (0=unlimited)",
+      "zh": "单 IP 并发连接上限（0=不限制）"
+    },
+    "type": "integer",
+    "scope": "environment",
+    "required": false,
+    "default": 0,
+    "min": 0,
+    "max": 10000
+  },
+  {
+    "attrname": "PG_PASSTHROUGH_CHECK_ENABLED",
+    "label": {
+      "en": "Alert when source IP passthrough seems broken (1/0)",
+      "zh": "源 IP 透传失效自检告警（1/0）"
+    },
+    "type": "integer",
+    "scope": "environment",
+    "required": false,
+    "default": 1,
+    "min": 0,
+    "max": 1
+  },
+  {
     "attrname": "PG_DETECTION_ENABLED",
     "label": {
       "en": "Enable detection (1/0)",
@@ -112,6 +175,32 @@
     "required": false,
     "default": 8,
     "min": 1,
+    "max": 100000
+  },
+  {
+    "attrname": "PG_SLOW_WINDOW_SECONDS",
+    "label": {
+      "en": "Slow brute-force long window in seconds (0=off)",
+      "zh": "慢速爆破长窗口（秒，0=关闭）"
+    },
+    "type": "integer",
+    "scope": "environment",
+    "required": false,
+    "default": 600,
+    "min": 0,
+    "max": 86400
+  },
+  {
+    "attrname": "PG_SLOW_CONN_THRESHOLD",
+    "label": {
+      "en": "Slow brute-force connection threshold in window (0=off)",
+      "zh": "慢速爆破长窗口连接数阈值（0=关闭）"
+    },
+    "type": "integer",
+    "scope": "environment",
+    "required": false,
+    "default": 0,
+    "min": 0,
     "max": 100000
   },
   {
@@ -239,32 +328,10 @@
     "default": "cn"
   },
   {
-    "attrname": "PG_TLS_CERT_FILE",
-    "label": {
-      "en": "TLS certificate chain PEM path",
-      "zh": "TLS 证书链 PEM 路径"
-    },
-    "type": "string",
-    "scope": "environment",
-    "required": false,
-    "default": "/data/certs/fullchain.pem"
-  },
-  {
-    "attrname": "PG_TLS_KEY_FILE",
-    "label": {
-      "en": "TLS private key PEM path",
-      "zh": "TLS 私钥 PEM 路径"
-    },
-    "type": "string",
-    "scope": "environment",
-    "required": false,
-    "default": "/data/certs/privkey.pem"
-  },
-  {
     "attrname": "PG_API_TOKEN",
     "label": {
-      "en": "API token for script cert push (set in Web recommended)",
-      "zh": "脚本推送证书用 API Token（建议在 Web 中设置）"
+      "en": "API token for script API access (set in Web recommended)",
+      "zh": "脚本调用 API 用 Token（建议在 Web 中设置）"
     },
     "type": "string",
     "scope": "environment",

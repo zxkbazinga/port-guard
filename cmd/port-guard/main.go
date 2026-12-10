@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strconv"
 	"syscall"
 	"time"
 
@@ -84,6 +85,21 @@ func main() {
 	})
 	proxyServer = proxy.New(cfg, logger, engine, s)
 	notifier.SetCountryLookup(proxyServer.Country)
+	// 累进封禁：违规次数越高时长越长，需用最终时长覆盖代理本地封禁（回调里用的是基础时长）。
+	manager.SetEscalationHook(func(ip string, minutes int) {
+		proxyServer.Block(ip, minutes)
+	})
+
+	// 源 IP 透传失效自检：转发端口收到私网来源时推送运维告警，
+	// 提示白名单 fail-open 风险（否则攻击检测会被静默绕过）。
+	proxyServer.SetPassthroughAlertHook(func(ip string, port int) {
+		notifier.Alert("Port Guard 源 IP 透传告警",
+			"### Port Guard 源 IP 透传告警\n\n"+
+				"转发端口 **"+strconv.Itoa(port)+"** 收到私网来源 **"+ip+"**。\n\n"+
+				"这通常意味着爱快端口映射未透传公网源 IP，导致该连接命中白名单被直接放行，"+
+				"攻击检测与封禁可能已失效。请检查爱快端口映射的「内网目标」是否指向容器 IP（如 172.18.20.100），而非宿主机 LAN IP。\n\n"+
+				"时间："+time.Now().Format("2006-01-02 15:04:05"))
+	})
 
 	// 地区拒绝也拉黑：与检测告警走同一条封禁链路（本地即时 + DB 记录，
 	// 封禁管理页可见），但不喂检测引擎，避免污染连接频率等统计。

@@ -29,13 +29,20 @@ const (
 
 // BanInfo 是一条封禁提醒的内容。
 type BanInfo struct {
-	IP      string
-	Reason  string
-	Rule    string
-	Port    int
-	Proto   string
-	Minutes int
-	Source  string // attack / geo_block / manual
+	IP             string
+	Reason         string
+	Rule           string
+	Port           int
+	Proto          string
+	Minutes        int
+	Source         string // attack / geo_block / manual
+	ViolationCount int    // 该 IP 累计违规次数（累进封禁），<=1 时不展示
+}
+
+// notice 是通知队列里的统一消息：封禁提醒或通用告警。
+type notice struct {
+	ban         *BanInfo
+	title, text string // 通用告警（非封禁）使用
 }
 
 // Notifier 钉钉通知器。配置每次发送时从 Config 读取，Web 保存后立即生效。
@@ -44,7 +51,7 @@ type Notifier struct {
 	log     *slog.Logger
 	client  *http.Client
 	country func(string) string
-	queue   chan BanInfo
+	queue   chan notice
 	ctx     context.Context
 	cancel  context.CancelFunc
 	mu      sync.RWMutex // 保护队列关闭，避免退出时的残余告警写入已关闭通道
@@ -57,7 +64,7 @@ func New(cfg *config.Config, log *slog.Logger) *Notifier {
 	ctx, cancel := context.WithCancel(context.Background())
 	return &Notifier{
 		cfg: cfg, log: log, client: &http.Client{Timeout: requestTimeout},
-		queue: make(chan BanInfo, queueSize), ctx: ctx, cancel: cancel,
+		queue: make(chan notice, queueSize), ctx: ctx, cancel: cancel,
 	}
 }
 
@@ -92,20 +99,43 @@ func (n *Notifier) Ban(info BanInfo) {
 		return
 	}
 	select {
-	case n.queue <- info:
+	case n.queue <- notice{ban: &info}:
 	default:
 		n.log.Warn("钉钉通知队列已满，丢弃一条提醒", "ip", info.IP)
 	}
 }
 
+// Alert 异步发送一条通用告警（非封禁），用于配置异常等运维提醒。
+func (n *Notifier) Alert(title, text string) {
+	if n == nil {
+		return
+	}
+	n.mu.RLock()
+	defer n.mu.RUnlock()
+	if n.stopped {
+		return
+	}
+	select {
+	case n.queue <- notice{title: title, text: text}:
+	default:
+		n.log.Warn("钉钉通知队列已满，丢弃一条告警", "title", title)
+	}
+}
+
 func (n *Notifier) loop() {
 	defer n.wg.Done()
-	for info := range n.queue {
+	for msg := range n.queue {
 		if n.ctx.Err() != nil {
 			return
 		}
-		if err := n.sendBan(n.ctx, info); err != nil {
-			n.log.Warn("钉钉通知发送失败", "ip", info.IP, "err", err)
+		if msg.ban != nil {
+			if err := n.sendBan(n.ctx, *msg.ban); err != nil {
+				n.log.Warn("钉钉通知发送失败", "ip", msg.ban.IP, "err", err)
+			}
+		} else if msg.title != "" {
+			if err := n.send(n.ctx, msg.title, msg.text); err != nil {
+				n.log.Warn("钉钉告警发送失败", "title", msg.title, "err", err)
+			}
 		}
 	}
 }
@@ -143,6 +173,9 @@ func (n *Notifier) sendBan(ctx context.Context, info BanInfo) error {
 		body.WriteString("- 封禁时长：" + strconv.Itoa(info.Minutes) + " 分钟\n")
 	} else {
 		body.WriteString("- 封禁时长：永久\n")
+	}
+	if info.ViolationCount > 1 {
+		body.WriteString("- 违规次数：第 " + strconv.Itoa(info.ViolationCount) + " 次（已累进加重）\n")
 	}
 	body.WriteString("- 触发来源：" + banSourceName(info.Source) + "\n")
 	body.WriteString("- 时间：" + time.Now().Format("2006-01-02 15:04:05") + "\n")

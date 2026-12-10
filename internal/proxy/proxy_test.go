@@ -1,19 +1,10 @@
 package proxy
 
 import (
-	"crypto/ecdsa"
-	"crypto/elliptic"
-	"crypto/rand"
-	"crypto/tls"
-	"crypto/x509"
-	"crypto/x509/pkix"
-	"encoding/pem"
 	"fmt"
 	"io"
 	"log/slog"
-	"math/big"
 	"net"
-	"os"
 	"path/filepath"
 	"testing"
 	"time"
@@ -357,273 +348,6 @@ func TestDisabledForwardNotListened(t *testing.T) {
 	}
 }
 
-func writeTestCert(t *testing.T, dir string) (string, string) {
-	t.Helper()
-	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-	if err != nil {
-		t.Fatal(err)
-	}
-	tmpl := x509.Certificate{
-		SerialNumber: big.NewInt(1),
-		Subject:      pkix.Name{CommonName: "port-guard-test"},
-		NotBefore:    time.Now().Add(-time.Hour),
-		NotAfter:     time.Now().Add(time.Hour),
-		KeyUsage:     x509.KeyUsageDigitalSignature | x509.KeyUsageCertSign,
-		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
-		IPAddresses:  []net.IP{net.ParseIP("127.0.0.1")},
-		IsCA:         true,
-	}
-	der, err := x509.CreateCertificate(rand.Reader, &tmpl, &tmpl, &key.PublicKey, key)
-	if err != nil {
-		t.Fatal(err)
-	}
-	keyDER, err := x509.MarshalECPrivateKey(key)
-	if err != nil {
-		t.Fatal(err)
-	}
-	certPath := filepath.Join(dir, "fullchain.pem")
-	keyPath := filepath.Join(dir, "privkey.pem")
-	if err := os.WriteFile(certPath, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(keyPath, pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyDER}), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	return certPath, keyPath
-}
-
-// writeMismatchedCert 生成一张自签证书，其 SAN 里的 IP 与后端实际监听地址不一致，
-// 用于验证「忽略 SSL 证书」场景下代理确实跳过了证书校验。
-func writeMismatchedCert(t *testing.T, dir string) (string, string) {
-	t.Helper()
-	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-	if err != nil {
-		t.Fatal(err)
-	}
-	tmpl := x509.Certificate{
-		SerialNumber: big.NewInt(2),
-		Subject:      pkix.Name{CommonName: "internal-self-signed"},
-		NotBefore:    time.Now().Add(-time.Hour),
-		NotAfter:     time.Now().Add(time.Hour),
-		KeyUsage:     x509.KeyUsageDigitalSignature | x509.KeyUsageCertSign,
-		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
-		IPAddresses:  []net.IP{net.ParseIP("10.99.99.99")},
-		IsCA:         true,
-	}
-	der, err := x509.CreateCertificate(rand.Reader, &tmpl, &tmpl, &key.PublicKey, key)
-	if err != nil {
-		t.Fatal(err)
-	}
-	keyDER, err := x509.MarshalECPrivateKey(key)
-	if err != nil {
-		t.Fatal(err)
-	}
-	certPath := filepath.Join(dir, "backend-fullchain.pem")
-	keyPath := filepath.Join(dir, "backend-privkey.pem")
-	if err := os.WriteFile(certPath, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(keyPath, pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyDER}), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	return certPath, keyPath
-}
-
-func TestBackendTLSIgnoreCert(t *testing.T) {
-	cfg, s, eng, log := testSetup(t)
-	backendPort := freePort(t)
-	listenPort := freePort(t)
-
-	// 后端 HTTPS 服务：自签证书，SAN 里的 IP 与实际监听地址 127.0.0.1 不一致
-	certFile, keyFile := writeMismatchedCert(t, t.TempDir())
-	cert, err := tls.LoadX509KeyPair(certFile, keyFile)
-	if err != nil {
-		t.Fatal(err)
-	}
-	bl, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", backendPort))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer bl.Close()
-	tlsLn := tls.NewListener(bl, &tls.Config{Certificates: []tls.Certificate{cert}, MinVersion: tls.VersionTLS12})
-	go func() {
-		for {
-			c, err := tlsLn.Accept()
-			if err != nil {
-				return
-			}
-			go func() {
-				defer c.Close()
-				buf := make([]byte, 128)
-				n, _ := c.Read(buf)
-				_, _ = c.Write(buf[:n])
-			}()
-		}
-	}()
-
-	// 入口用普通 TCP 透传，后端启用 TLS；没有后端域名/SNI 可填
-	_ = s.UpsertForward(store.Forward{
-		ListenPort: listenPort, BackendIP: "127.0.0.1", BackendPort: backendPort,
-		Protocol: "tcp", Enabled: true, BackendTLS: true,
-	})
-	p := New(cfg, log, eng, s)
-	if err := p.Reload(); err != nil {
-		t.Fatal(err)
-	}
-	defer p.Stop()
-
-	conn, err := net.DialTimeout("tcp", fmt.Sprintf("127.0.0.1:%d", listenPort), 2*time.Second)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer conn.Close()
-	fmt.Fprint(conn, "hello-backend-tls")
-	_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
-	buf := make([]byte, 128)
-	n, err := conn.Read(buf)
-	if err != nil {
-		t.Fatalf("后端 HTTPS 自签证书应被忽略，连接却失败: %v", err)
-	}
-	if string(buf[:n]) != "hello-backend-tls" {
-		t.Fatalf("回声不符: %q", string(buf[:n]))
-	}
-}
-
-func TestTLSListenerTermination(t *testing.T) {
-	cfg, s, eng, log := testSetup(t)
-	backendPort := freePort(t)
-	listenPort := freePort(t)
-
-	bl, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", backendPort))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer bl.Close()
-	go func() {
-		for {
-			c, err := bl.Accept()
-			if err != nil {
-				return
-			}
-			go func() {
-				defer c.Close()
-				buf := make([]byte, 128)
-				n, _ := c.Read(buf)
-				_, _ = c.Write(buf[:n])
-			}()
-		}
-	}()
-
-	certFile, keyFile := writeTestCert(t, t.TempDir())
-	_ = cfg.Update(map[string]any{"tls_cert_file": certFile, "tls_key_file": keyFile})
-	_ = s.UpsertForward(store.Forward{
-		ListenPort: listenPort, BackendIP: "127.0.0.1", BackendPort: backendPort,
-		Protocol: "tcp", Enabled: true, ListenTLS: true,
-	})
-	p := New(cfg, log, eng, s)
-	if err := p.Reload(); err != nil {
-		t.Fatal(err)
-	}
-	defer p.Stop()
-
-	conn, err := tls.Dial("tcp", fmt.Sprintf("127.0.0.1:%d", listenPort), &tls.Config{InsecureSkipVerify: true})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer conn.Close()
-	fmt.Fprint(conn, "hello-tls")
-	_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
-	buf := make([]byte, 128)
-	n, err := conn.Read(buf)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if string(buf[:n]) != "hello-tls" {
-		t.Fatalf("TLS 终结回声不符: %q", string(buf[:n]))
-	}
-}
-
-// TestTLSListenerSurvivesBadHandshake 验证把 TLS 握手移到连接 goroutine 后，
-// 畸形握手与"连上不发 ClientHello"的连接都不会影响其他连接的转发。
-// 这类探测流量是攻击场景的常见伴生物，不能让监听端口因此"假死"。
-func TestTLSListenerSurvivesBadHandshake(t *testing.T) {
-	cfg, s, eng, log := testSetup(t)
-	backendPort := freePort(t)
-	listenPort := freePort(t)
-
-	certFile, keyFile := writeTestCert(t, t.TempDir())
-	if err := cfg.Update(map[string]any{"tls_cert_file": certFile, "tls_key_file": keyFile}); err != nil {
-		t.Fatal(err)
-	}
-
-	// 后端是普通 TCP echo（入口 TLS 终结后以明文回源）。
-	bl, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", backendPort))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer bl.Close()
-	go func() {
-		for {
-			c, e := bl.Accept()
-			if e != nil {
-				return
-			}
-			go func() {
-				defer c.Close()
-				buf := make([]byte, 128)
-				n, _ := c.Read(buf)
-				_, _ = c.Write(buf[:n])
-			}()
-		}
-	}()
-
-	_ = s.UpsertForward(store.Forward{
-		ListenPort: listenPort, BackendIP: "127.0.0.1", BackendPort: backendPort,
-		Protocol: "tcp", Enabled: true, ListenTLS: true,
-	})
-	p := New(cfg, log, eng, s)
-	if err := p.Reload(); err != nil {
-		t.Fatal(err)
-	}
-	defer p.Stop()
-
-	addr := fmt.Sprintf("127.0.0.1:%d", listenPort)
-
-	// 1) telnet / 端口扫描常见行为：连上后什么都不发，保持连接不放。
-	stalled, err := net.DialTimeout("tcp", addr, 2*time.Second)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer stalled.Close()
-	time.Sleep(100 * time.Millisecond) // 让 Accept 取走该连接并进入握手
-
-	// 2) 畸形握手：发送非 TLS 明文后立即断开。
-	bad, err := net.DialTimeout("tcp", addr, 2*time.Second)
-	if err != nil {
-		t.Fatal(err)
-	}
-	_, _ = bad.Write([]byte("GET / HTTP/1.1\r\nHost: x\r\n\r\n"))
-	_ = bad.Close()
-
-	// 3) 正常 HTTPS 客户端仍应完成握手并被转发。
-	conn, err := tls.DialWithDialer(&net.Dialer{Timeout: 2 * time.Second}, "tcp", addr,
-		&tls.Config{InsecureSkipVerify: true, MinVersion: tls.VersionTLS12})
-	if err != nil {
-		t.Fatalf("畸形/空握手后监听端口应仍然可用，实际连接失败: %v", err)
-	}
-	defer conn.Close()
-	_ = conn.SetDeadline(time.Now().Add(2 * time.Second))
-	fmt.Fprint(conn, "still-alive")
-	buf := make([]byte, 128)
-	n, err := conn.Read(buf)
-	if err != nil {
-		t.Fatalf("转发失败: %v", err)
-	}
-	if string(buf[:n]) != "still-alive" {
-		t.Fatalf("回声不符: %q", string(buf[:n]))
-	}
-}
-
 // fatalAcceptError 模拟一次非临时 Accept 故障。
 type fatalAcceptError struct{}
 
@@ -771,4 +495,76 @@ func TestServeRetriesTemporaryAcceptError(t *testing.T) {
 		time.Sleep(10 * time.Millisecond)
 	}
 	t.Fatal("临时错误重试后连接未被转发处理")
+}
+
+// TestPerIPConcurrencyLimit 验证每 IP 并发上限：达到上限后拒绝新连接，
+// 释放名额后又能接受；limit<=0 时不限制。
+func TestPerIPConcurrencyLimit(t *testing.T) {
+	cfg, s, eng, log := testSetup(t)
+	p := New(cfg, log, eng, s)
+	const ip = "223.5.5.5"
+
+	if !p.acquireConn(ip, 2) {
+		t.Fatal("第 1 个名额应获取成功")
+	}
+	if !p.acquireConn(ip, 2) {
+		t.Fatal("第 2 个名额应获取成功")
+	}
+	if p.acquireConn(ip, 2) {
+		t.Fatal("第 3 个名额应被拒绝（已达上限 2）")
+	}
+	if got := p.connCountFor(ip); got != 2 {
+		t.Fatalf("并发计数 = %d, want 2", got)
+	}
+	p.releaseConn(ip)
+	if got := p.connCountFor(ip); got != 1 {
+		t.Fatalf("释放后计数 = %d, want 1", got)
+	}
+	if !p.acquireConn(ip, 2) {
+		t.Fatal("释放一个名额后应能再次获取")
+	}
+	p.releaseConn(ip)
+	p.releaseConn(ip)
+	if got := p.connCountFor(ip); got != 0 {
+		t.Fatalf("全部释放后计数 = %d, want 0", got)
+	}
+	// limit<=0 不限制
+	for i := 0; i < 20; i++ {
+		if !p.acquireConn(ip, 0) {
+			t.Fatal("limit=0 不应限制")
+		}
+	}
+}
+
+// TestPassthroughAlertHook 验证转发端口收到私网来源时触发透传自检告警，
+// 且同一 IP 有节流（10 分钟内只告警一次），关闭开关后不触发。
+func TestPassthroughAlertHook(t *testing.T) {
+	cfg, s, eng, log := testSetup(t)
+	p := New(cfg, log, eng, s)
+	var hits int
+	p.SetPassthroughAlertHook(func(ip string, port int) { hits++ })
+
+	// 私网网桥网关地址 → 触发告警
+	p.checkPassthrough("172.18.20.1", 22300)
+	if hits != 1 {
+		t.Fatalf("私网来源应触发 1 次告警，实际 %d", hits)
+	}
+	// 同一 IP 立刻重连 → 节流，不再告警
+	p.checkPassthrough("172.18.20.1", 22300)
+	if hits != 1 {
+		t.Fatalf("节流期内不应重复告警，实际 %d", hits)
+	}
+	// 公网 IP → 不触发
+	p.checkPassthrough("223.5.5.5", 22300)
+	if hits != 1 {
+		t.Fatalf("公网来源不应触发告警，实际 %d", hits)
+	}
+	// 关闭自检后，新的私网 IP 也不触发
+	if err := cfg.Update(map[string]any{"passthrough_check_enabled": false}); err != nil {
+		t.Fatal(err)
+	}
+	p.checkPassthrough("10.9.8.7", 22300)
+	if hits != 1 {
+		t.Fatalf("关闭自检后不应告警，实际 %d", hits)
+	}
 }

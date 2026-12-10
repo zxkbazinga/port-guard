@@ -19,6 +19,16 @@
     <label class="full">白名单（CIDR，逗号分隔，不封禁）<input name="whitelist" value="{{.Cfg.whitelist}}"></label>
     <label class="check"><input type="checkbox" name="ignore_private_ips" {{checked .Cfg.ignore_private_ips}}> 忽略私网地址（防止误封内网）</label>
   </div>
+  <div class="sub-block">
+    <h3>累进封禁</h3>
+    <p class="desc">同一 IP 被反复封禁时，时长按阶梯逐级加重，让惯犯攻击成本越来越高。解封（手工）会清零该 IP 的违规次数。</p>
+    <div class="form-grid">
+      <label class="check"><input type="checkbox" name="ban_escalation_enabled" {{checked .Cfg.ban_escalation_enabled}}> 启用累进封禁</label>
+      <label class="full">封禁阶梯（分钟，逗号分隔，从小到大）<input name="ban_escalation_steps" value="{{.Cfg.ban_escalation_steps}}" placeholder="30,60,240,1440"></label>
+      <label>计数重置（小时）<input type="number" name="ban_escalation_reset_hours" value="{{.Cfg.ban_escalation_reset_hours}}" min="0" placeholder="24"></label>
+    </div>
+    <p class="hint">第 1 次违规用第一级时长（默认 30 分钟），第 2 次用第二级（1 小时），依此类推，超过阶梯数后固定用最长一级（24 小时）。封禁时长为 0（永久）时不参与累进。计数重置填 0 表示永不自动清零。</p>
+  </div>
 </section>
 
 <section class="panel">
@@ -80,50 +90,11 @@
         <option value="cn_all" {{if eq .Cfg.geo_mode "cn_all"}}selected{{end}}>中国大陆 + 中国香港 + 中国澳门 + 中国台湾</option>
       </select>
     </label>
+    <label>单 IP 并发连接上限（0=不限制）<input type="number" name="max_conns_per_ip" value="{{.Cfg.max_conns_per_ip}}" min="0" placeholder="0"></label>
+    <label class="check"><input type="checkbox" name="passthrough_check_enabled" {{checked .Cfg.passthrough_check_enabled}}> 源 IP 透传失效自检告警</label>
   </div>
   <p class="hint">地区限制按 APNIC 官方分配表离线判断，只作用于转发端口：非允许地区的公网 IP 在建立连接时直接拒绝，转发日志记为「地区限制拒绝」。管理界面 5657、白名单和内网私网地址不受影响，境外访问被拒不会影响你登录配置页。数据随应用编译，不依赖外部查询服务。</p>
-</section>
-
-<section class="panel">
-  <div class="section-head">
-    <h2>HTTPS 证书（代理 TLS 终结）</h2>
-    <div class="section-actions">
-      <span class="save-feedback" hidden></span>
-      <button type="button" class="primary small section-save" data-label="HTTPS 证书">保存</button>
-    </div>
-  </div>
-  <p class="desc">可以直接在页面上传证书链和私钥，不需要 SSH/SFTP。文件会写入应用持久化目录，容器内默认路径是 <span class="mono">/data/certs/fullchain.pem</span> 与 <span class="mono">/data/certs/privkey.pem</span>。上传成功后会自动重建转发监听器；只有转发规则勾选「入口 HTTPS」时才会加载证书。</p>
-  <div class="form-grid">
-    <label class="full">证书链 PEM 路径<input name="tls_cert_file" value="{{.Cfg.tls_cert_file}}" placeholder="/data/certs/fullchain.pem"></label>
-    <label class="full">私钥 PEM 路径<input name="tls_key_file" value="{{.Cfg.tls_key_file}}" placeholder="/data/certs/privkey.pem"></label>
-  </div>
-  <div class="cert-upload">
-    <label>选择证书链 PEM<input id="certFileInput" type="file" accept=".pem,.crt,.cer,text/plain"></label>
-    <label>选择私钥 PEM<input id="keyFileInput" type="file" accept=".pem,.key,text/plain"></label>
-    <div class="section-actions">
-      <button type="button" id="certUploadBtn" class="primary small">上传证书并生效</button>
-      <span id="certUploadResult" class="save-feedback"></span>
-    </div>
-    <p id="certStatus" class="hint">证书状态检查中…</p>
-  </div>
-
-  <div class="cert-push">
-    <h3>自动推送（推荐 · 配合 Gately 自动部署）</h3>
-    <p class="desc">在 Gately 证书自动部署的「复制后执行」里填入下方命令。证书签发/续期后 Gately 会自动把 <span class="mono">$certFile</span> / <span class="mono">$keyFile</span> 两个文件推到本应用，校验匹配后自动重载，无需 SSH/SFTP、无需登录。</p>
-    <div class="form-grid">
-      <label class="full">API Token（显示 <span class="mono">********</span> 表示保持不变）<input type="password" name="api_token" value="{{.Cfg.api_token}}" autocomplete="new-password" placeholder="点下方按钮生成，或自定义一串随机字符串"></label>
-    </div>
-    <div class="section-actions">
-      <button type="button" id="genTokenBtn" class="btn small">生成随机 Token</button>
-      <button type="button" id="copyPushBtn" class="btn small">复制推送命令</button>
-      <span id="pushCopyResult" class="save-feedback"></span>
-    </div>
-    <label class="full push-cmd">填入 Gately「复制后执行」的命令（已内嵌真实 Token，单行）
-      <textarea id="pushCommand" rows="3" readonly spellcheck="false">{{.PushCommand}}</textarea>
-    </label>
-    <p class="hint">API Token 供脚本推送证书使用，留空则禁用推送。命令已是单行，已自动填入当前 Token；只需把 <span class="mono">PORT_GUARD_IP</span> 换成能访问本应用的地址（Gately 在容器内就填容器可达的 IP）。修改 Token 后请点「保存」并刷新本页，命令会自动更新。私钥通过内网传输，请勿用公网明文 HTTP。</p>
-  </div>
-
+  <p class="hint"><strong>并发上限</strong>限制同一 IP 同时保持的连接数，防止瞬间并发打满后端（如 SSH 默认 10 路）。设为 0 关闭。<strong>透传自检</strong>在转发端口收到私网来源（如 172.18.20.1）时打醒目日志并推钉钉，提示爱快映射可能没透传公网 IP、防护被白名单绕过——这是提示不阻断，同一 IP 每 10 分钟最多告警一次。</p>
 </section>
 
 <section class="panel">
@@ -144,6 +115,15 @@
     <label>日志保留（天）<input type="number" name="event_retention_days" value="{{.Cfg.event_retention_days}}" min="1"></label>
   </div>
   <p class="hint">短连接爆破：连接建立后 3 秒内传输不足 8KB 就断开（如密码爆破只交换认证包），窗口内达到阈值即封禁。SSH/MySQL/RDP 正常登录后会有持续流量，不受影响。</p>
+  <div class="sub-block">
+    <h3>慢速爆破长窗口</h3>
+    <p class="desc">针对刻意拉长间隔、绕开 60 秒短窗口的低频爆破，在更长时间窗内累计连接数。默认关闭，按需开启。</p>
+    <div class="form-grid">
+      <label>长窗口（秒，0=关闭）<input type="number" name="slow_window_seconds" value="{{.Cfg.slow_window_seconds}}" min="0" placeholder="600"></label>
+      <label>窗口内连接数阈值（0=关闭）<input type="number" name="slow_conn_threshold" value="{{.Cfg.slow_conn_threshold}}" min="0" placeholder="0"></label>
+    </div>
+    <p class="hint">例如窗口 600 秒、阈值 30：10 分钟内累计 30 次连接即判定慢速爆破。两项都大于 0 才生效；阈值留 0 表示关闭此规则。正常用户少量连接不受影响。</p>
+  </div>
 </section>
 
 <section class="panel">
@@ -158,7 +138,9 @@
     <label>用户名<input name="web_username" value="{{.Cfg.web_username}}"></label>
     <label>新密码<input type="password" name="web_password" placeholder="留空表示不修改"></label>
     <label>会话时长（小时）<input type="number" name="web_session_hours" value="{{.Cfg.web_session_hours}}" min="1"></label>
+    <label class="full">API Token（脚本调用 API 用，显示 ******** 表示保持不变）<input type="password" name="api_token" value="{{.Cfg.api_token}}" autocomplete="new-password" placeholder="留空则禁用 Token 认证"></label>
   </div>
+  <p class="hint">API Token 供外部脚本以 Bearer Token 方式调用本应用的 API（如封禁/解封），留空则只能用界面登录的会话访问。</p>
 </section>
 
 </form>

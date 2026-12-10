@@ -19,8 +19,7 @@ type Store struct {
 	mu sync.RWMutex
 }
 
-// Forward 是一条 TCP 转发规则（代理模式）：监听本机端口，转发到内网后端。
-// ListenTLS 表示监听端用证书终结客户端 HTTPS；BackendTLS 表示到后端重新发起 TLS。
+// Forward 是一条 TCP 转发规则（代理模式）：监听本机端口，原样转发到内网后端。
 type Forward struct {
 	ID          int64  `json:"id"`
 	ListenPort  int    `json:"listen_port"`
@@ -30,8 +29,6 @@ type Forward struct {
 	Label       string `json:"label"`
 	Enabled     bool   `json:"enabled"`
 	UpdatedAt   int64  `json:"updated_at"`
-	ListenTLS   bool   `json:"listen_tls"`
-	BackendTLS  bool   `json:"backend_tls"`
 }
 
 // Event 是一条检测/封禁事件。
@@ -84,9 +81,7 @@ CREATE TABLE IF NOT EXISTS forwards (
     protocol TEXT DEFAULT 'tcp',
     label TEXT DEFAULT '',
     enabled INTEGER DEFAULT 1,
-    updated_at INTEGER DEFAULT 0,
-    listen_tls INTEGER DEFAULT 0,
-    backend_tls INTEGER DEFAULT 0
+    updated_at INTEGER DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_events_ts ON events(ts DESC);
 CREATE INDEX IF NOT EXISTS idx_events_ip ON events(ip);
@@ -102,6 +97,11 @@ CREATE TABLE IF NOT EXISTS bans (
     active INTEGER DEFAULT 1
 );
 CREATE INDEX IF NOT EXISTS idx_bans_active ON bans(active, expires_at);
+CREATE TABLE IF NOT EXISTS offenders (
+    ip TEXT PRIMARY KEY,
+    violations INTEGER DEFAULT 0,
+    last_seen INTEGER DEFAULT 0
+);
 `
 
 // Open 打开（必要时创建）数据库并初始化表结构。
@@ -121,49 +121,7 @@ func Open(path string) (*Store, error) {
 		db.Close()
 		return nil, fmt.Errorf("初始化数据库失败: %w", err)
 	}
-	if err = migrateForwards(db); err != nil {
-		db.Close()
-		return nil, fmt.Errorf("升级转发规则表失败: %w", err)
-	}
 	return &Store{db: db}, nil
-}
-
-// migrateForwards 为旧数据库补齐 TLS 终结相关字段，保留既有转发规则。
-func migrateForwards(db *sql.DB) error {
-	rows, err := db.Query("PRAGMA table_info(forwards)")
-	if err != nil {
-		return err
-	}
-	cols := map[string]bool{}
-	for rows.Next() {
-		var cid, notnull, pk int
-		var name, typ string
-		var dflt sql.NullString
-		if err := rows.Scan(&cid, &name, &typ, &notnull, &dflt, &pk); err != nil {
-			rows.Close()
-			return err
-		}
-		cols[name] = true
-	}
-	if err := rows.Err(); err != nil {
-		rows.Close()
-		return err
-	}
-	rows.Close()
-
-	migrations := []struct{ name, ddl string }{
-		{"listen_tls", "ALTER TABLE forwards ADD COLUMN listen_tls INTEGER DEFAULT 0"},
-		{"backend_tls", "ALTER TABLE forwards ADD COLUMN backend_tls INTEGER DEFAULT 0"},
-	}
-	for _, m := range migrations {
-		if cols[m.name] {
-			continue
-		}
-		if _, err := db.Exec(m.ddl); err != nil {
-			return err
-		}
-	}
-	return nil
 }
 
 func (s *Store) Close() error { return s.db.Close() }
@@ -382,12 +340,54 @@ func (s *Store) ActiveBanCount() (int, error) {
 	return n, err
 }
 
+// ------------------------------------------------------------ offenders --
+
+// BumpOffender 使某 IP 的违规次数 +1，返回递增后的次数。
+// lastSeen 超过 resetHours 时计数归零后重新记为 1，避免永久累积。
+func (s *Store) BumpOffender(ip string, resetHours int) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	now := time.Now().Unix()
+	var count, lastSeen int
+	err := s.db.QueryRow("SELECT violations, last_seen FROM offenders WHERE ip = ?", ip).Scan(&count, &lastSeen)
+	if err == sql.ErrNoRows {
+		count = 0
+	} else if err != nil {
+		return 0, err
+	}
+	if resetHours > 0 && lastSeen > 0 && now-int64(lastSeen) > int64(resetHours)*3600 {
+		count = 0 // 超过重置窗口，重新开始累计
+	}
+	count++
+	_, err = s.db.Exec(`INSERT INTO offenders(ip, violations, last_seen) VALUES(?, ?, ?)
+ON CONFLICT(ip) DO UPDATE SET violations = excluded.violations, last_seen = excluded.last_seen`,
+		ip, count, now)
+	return count, err
+}
+
+// ResetOffender 清零某 IP 的违规计数（手工解封时调用，给一次"改过"机会）。
+func (s *Store) ResetOffender(ip string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	_, err := s.db.Exec("DELETE FROM offenders WHERE ip = ?", ip)
+	return err
+}
+
+// PruneOffenders 清理长期未再违规的计数，防止该表无限增长。
+func (s *Store) PruneOffenders(days int) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	cutoff := time.Now().Unix() - int64(days)*86400
+	_, err := s.db.Exec("DELETE FROM offenders WHERE last_seen < ?", cutoff)
+	return err
+}
+
 // ------------------------------------------------------------- forwards --
 
 func (s *Store) ListForwards(enabledOnly bool) ([]Forward, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	query := "SELECT id, listen_port, backend_ip, backend_port, protocol, label, enabled, updated_at, listen_tls, backend_tls FROM forwards"
+	query := "SELECT id, listen_port, backend_ip, backend_port, protocol, label, enabled, updated_at FROM forwards"
 	if enabledOnly {
 		query += " WHERE enabled = 1"
 	}
@@ -400,15 +400,12 @@ func (s *Store) ListForwards(enabledOnly bool) ([]Forward, error) {
 	var out []Forward
 	for rows.Next() {
 		var f Forward
-		var enabled, listenTLS, backendTLS int
+		var enabled int
 		if err := rows.Scan(&f.ID, &f.ListenPort, &f.BackendIP, &f.BackendPort,
-			&f.Protocol, &f.Label, &enabled, &f.UpdatedAt,
-			&listenTLS, &backendTLS); err != nil {
+			&f.Protocol, &f.Label, &enabled, &f.UpdatedAt); err != nil {
 			return nil, err
 		}
 		f.Enabled = enabled == 1
-		f.ListenTLS = listenTLS == 1
-		f.BackendTLS = backendTLS == 1
 		out = append(out, f)
 	}
 	return out, rows.Err()
@@ -421,32 +418,21 @@ func (s *Store) UpsertForward(f Forward) error {
 	if f.Enabled {
 		enabled = 1
 	}
-	listenTLS := 0
-	if f.ListenTLS {
-		listenTLS = 1
-	}
-	backendTLS := 0
-	if f.BackendTLS {
-		backendTLS = 1
-	}
 	_, err := s.db.Exec(`
-INSERT INTO forwards(listen_port, backend_ip, backend_port, protocol, label, enabled, updated_at, listen_tls, backend_tls)
-VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)
+INSERT INTO forwards(listen_port, backend_ip, backend_port, protocol, label, enabled, updated_at)
+VALUES(?, ?, ?, ?, ?, ?, ?)
 ON CONFLICT(listen_port) DO UPDATE SET
     backend_ip = excluded.backend_ip,
     backend_port = excluded.backend_port,
     protocol = excluded.protocol,
     label = excluded.label,
     enabled = excluded.enabled,
-    updated_at = excluded.updated_at,
-    listen_tls = excluded.listen_tls,
-    backend_tls = excluded.backend_tls`,
-		f.ListenPort, f.BackendIP, f.BackendPort, f.Protocol, f.Label, enabled, time.Now().Unix(),
-		listenTLS, backendTLS)
+    updated_at = excluded.updated_at`,
+		f.ListenPort, f.BackendIP, f.BackendPort, f.Protocol, f.Label, enabled, time.Now().Unix())
 	return err
 }
 
-// UpdateForward 按 ID 更新一条转发规则的全部字段（监听端口、后端、TLS 选项）。
+// UpdateForward 按 ID 更新一条转发规则的全部字段（监听端口、后端）。
 func (s *Store) UpdateForward(id int64, f Forward) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -454,22 +440,12 @@ func (s *Store) UpdateForward(id int64, f Forward) error {
 	if f.Enabled {
 		enabled = 1
 	}
-	listenTLS := 0
-	if f.ListenTLS {
-		listenTLS = 1
-	}
-	backendTLS := 0
-	if f.BackendTLS {
-		backendTLS = 1
-	}
 	_, err := s.db.Exec(`
 UPDATE forwards SET
     listen_port = ?, backend_ip = ?, backend_port = ?, protocol = ?,
-    label = ?, enabled = ?, updated_at = ?,
-    listen_tls = ?, backend_tls = ?
+    label = ?, enabled = ?, updated_at = ?
 WHERE id = ?`,
-		f.ListenPort, f.BackendIP, f.BackendPort, f.Protocol, f.Label, enabled, time.Now().Unix(),
-		listenTLS, backendTLS, id)
+		f.ListenPort, f.BackendIP, f.BackendPort, f.Protocol, f.Label, enabled, time.Now().Unix(), id)
 	return err
 }
 

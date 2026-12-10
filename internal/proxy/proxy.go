@@ -4,7 +4,6 @@
 package proxy
 
 import (
-	"crypto/tls"
 	"errors"
 	"io"
 	"log/slog"
@@ -53,12 +52,14 @@ type Server struct {
 	// onGeoDeny 在地区拒绝时回调，由上层写封禁记录（封禁管理页可见）并加本地封禁。
 	// 须在 Reload/Start 前通过 SetGeoDenyHook 设置。
 	onGeoDeny func(ip string, port int)
+	// onSuspectPassthrough 在转发端口收到疑似网桥/私网源地址时回调，
+	// 提示公网源 IP 透传可能失效（白名单 fail-open 风险）。须在 Reload 前设置。
+	onSuspectPassthrough func(ip string, port int)
+	passthroughMu        sync.Mutex
+	lastPassthroughAlert map[string]time.Time
 
 	mu        sync.Mutex
 	listeners map[int]net.Listener // listenPort -> listener
-	// tlsCfg 是当前入口 TLS 配置快照。TLS 握手统一放在每条连接自己的 goroutine 中，
-	// Accept 循环只处理纯 TCP，错误语义单一，便于统一做重试与重建。
-	tlsCfg atomic.Pointer[tls.Config]
 	// 转发日志用固定容量环形缓冲，避免每条连接都整体复制切片产生 O(n) 拷贝与 GC 压力。
 	recBuf   [maxConnRecords]ConnRecord
 	recHead  int              // 下一条写入的槽位
@@ -66,6 +67,10 @@ type Server struct {
 	recIdx   map[uint64]int   // 记录 ID -> 槽位，供耗时回填 O(1) 定位
 	localBan map[string]int64 // IP -> 到期 Unix 秒；本地封禁，不依赖爱快 API
 	running  atomic.Bool
+
+	// 每 IP 并发连接计数（仅对非白名单公网 IP 生效），防止瞬间并发打满后端 MaxStartups。
+	connMu  sync.Mutex
+	ipConns map[string]int
 
 	total   atomic.Uint64
 	blocked atomic.Uint64
@@ -82,12 +87,53 @@ func New(cfg *config.Config, log *slog.Logger, eng *detector.Engine, s *store.St
 	}
 	return &Server{cfg: cfg, log: log, eng: eng, geo: geo, store: s,
 		listeners: make(map[int]net.Listener),
-		recIdx:    make(map[uint64]int), localBan: make(map[string]int64)}
+		recIdx:    make(map[uint64]int), localBan: make(map[string]int64),
+		ipConns: make(map[string]int), lastPassthroughAlert: make(map[string]time.Time)}
 }
 
 // SetGeoDenyHook 设置地区拒绝时的封禁回调（须在 Reload 前调用）。
 func (p *Server) SetGeoDenyHook(fn func(ip string, port int)) {
 	p.onGeoDeny = fn
+}
+
+// SetPassthroughAlertHook 设置源 IP 透传失效自检的告警回调（须在 Reload 前调用）。
+func (p *Server) SetPassthroughAlertHook(fn func(ip string, port int)) {
+	p.onSuspectPassthrough = fn
+}
+
+// checkPassthrough 检测转发端口是否收到"不该出现"的私网源地址。
+// 正常透传下转发端口的客户端应是公网 IP；若出现 Docker 网桥/私网地址，
+// 说明上游 DNAT 未透传源 IP，此时白名单会 fail-open 放过所有攻击，必须醒目告警。
+// 同一 IP 有节流（10 分钟），避免刷屏；不阻断连接（避免误伤合法内网访问）。
+func (p *Server) checkPassthrough(srcIP string, port int) {
+	if srcIP == "" || !p.cfg.PassthroughCheckEnabled() {
+		return
+	}
+	ip := net.ParseIP(srcIP)
+	if ip == nil || !ip.IsPrivate() {
+		return
+	}
+	now := time.Now()
+	p.passthroughMu.Lock()
+	last, seen := p.lastPassthroughAlert[srcIP]
+	if seen && now.Sub(last) < 10*time.Minute {
+		p.passthroughMu.Unlock()
+		return
+	}
+	p.lastPassthroughAlert[srcIP] = now
+	// 顺带清理过期条目，防止该表无限增长。
+	for key, ts := range p.lastPassthroughAlert {
+		if now.Sub(ts) > 30*time.Minute {
+			delete(p.lastPassthroughAlert, key)
+		}
+	}
+	p.passthroughMu.Unlock()
+
+	p.log.Warn("检测到转发端口收到私网来源，公网源 IP 透传可能失效（攻击检测可能被白名单绕过）",
+		"ip", srcIP, "listen", port, "hint", "请检查爱快端口映射的目标是否指向容器 IP（而非宿主机 LAN IP）")
+	if p.onSuspectPassthrough != nil {
+		p.onSuspectPassthrough(srcIP, port)
+	}
 }
 
 // Country 复用代理的地区索引查询 IP 归属地，供通知等模块使用。
@@ -166,6 +212,42 @@ func (p *Server) isLocallyBanned(ip string) bool {
 	return true
 }
 
+// acquireConn 尝试为 srcIP 占用一个并发连接名额。limit<=0 表示不限制，恒返回 true。
+// 返回 false 表示已达上限，调用方应拒绝连接。
+func (p *Server) acquireConn(srcIP string, limit int) bool {
+	if limit <= 0 || srcIP == "" {
+		return true
+	}
+	p.connMu.Lock()
+	defer p.connMu.Unlock()
+	if p.ipConns[srcIP] >= limit {
+		return false
+	}
+	p.ipConns[srcIP]++
+	return true
+}
+
+// releaseConn 释放 srcIP 的一个并发连接名额。
+func (p *Server) releaseConn(srcIP string) {
+	if srcIP == "" {
+		return
+	}
+	p.connMu.Lock()
+	defer p.connMu.Unlock()
+	if p.ipConns[srcIP] <= 1 {
+		delete(p.ipConns, srcIP)
+		return
+	}
+	p.ipConns[srcIP]--
+}
+
+// connCountFor 返回某 IP 当前并发连接数（测试与诊断用）。
+func (p *Server) connCountFor(srcIP string) int {
+	p.connMu.Lock()
+	defer p.connMu.Unlock()
+	return p.ipConns[srcIP]
+}
+
 // Reload 按当前配置重建所有监听器。配置变更后调用。
 func (p *Server) Reload() error {
 	p.mu.Lock()
@@ -187,7 +269,6 @@ func (p *Server) Reload() error {
 	}
 
 	if !p.cfg.ProxyEnabled() {
-		p.tlsCfg.Store(nil)
 		p.running.Store(false)
 		return nil
 	}
@@ -195,27 +276,7 @@ func (p *Server) Reload() error {
 	if err != nil {
 		return err
 	}
-	// 只有存在 TLS 终结规则时才要求证书文件存在，避免纯 TCP 用户被证书配置卡住。
-	var tlsCfg *tls.Config
 	for _, f := range forwards {
-		if f.ListenTLS {
-			tlsCfg, err = p.loadTLSConfig()
-			if err != nil {
-				p.log.Warn("TLS 证书加载失败，入口 HTTPS 规则将跳过", "err", err)
-				tlsCfg = nil
-			}
-			break
-		}
-	}
-	// 保存配置快照供各连接 goroutine 握手使用；Store(nil) 会清除旧证书配置。
-	p.tlsCfg.Store(tlsCfg)
-	for _, f := range forwards {
-		if f.ListenTLS && tlsCfg == nil {
-			p.log.Warn("跳过 TLS 规则：证书不可用", "port", f.ListenPort)
-			continue
-		}
-		// 统一监听纯 TCP：TLS 握手在每条连接的 goroutine 里完成，
-		// Accept 循环只面对纯 TCP 错误，重建逻辑无需区分监听器类型。
 		ln, err := net.Listen("tcp", ":"+strconv.Itoa(f.ListenPort))
 		if err != nil {
 			p.log.Warn("转发监听失败", "port", f.ListenPort, "err", err)
@@ -224,56 +285,17 @@ func (p *Server) Reload() error {
 		p.listeners[f.ListenPort] = ln
 		p.log.Info("转发监听已启动", "listen", f.ListenPort,
 			"backend", net.JoinHostPort(f.BackendIP, strconv.Itoa(f.BackendPort)),
-			"listen_tls", f.ListenTLS, "backend_tls", f.BackendTLS, "label", f.Label)
+			"label", f.Label)
 		go p.serve(ln, f)
 	}
 	p.running.Store(len(p.listeners) > 0)
 	return nil
 }
 
-// loadTLSConfig 从配置指定的 PEM 文件加载证书与私钥。
-func (p *Server) loadTLSConfig() (*tls.Config, error) {
-	certFile, keyFile := p.cfg.TLSFiles()
-	cert, err := tls.LoadX509KeyPair(certFile, keyFile)
-	if err != nil {
-		return nil, err
-	}
-	return &tls.Config{Certificates: []tls.Certificate{cert}, MinVersion: tls.VersionTLS12}, nil
-}
-
-// prepareFrontend 完成入口侧 TLS 握手。非 TLS 规则原样返回连接。
-// 握手在连接自己的 goroutine 内完成并带超时：单个畸形/空握手只影响该连接，
-// 不会累积占用 Accept 循环的资源。
-func (p *Server) prepareFrontend(conn net.Conn, f store.Forward, start time.Time, srcIP, backend string) (net.Conn, bool) {
-	if !f.ListenTLS {
-		return conn, true
-	}
-	cfg := p.tlsCfg.Load()
-	if cfg == nil {
-		p.record(start, srcIP, f, backend, "TLS配置错误", time.Since(start))
-		p.log.Warn("TLS 规则缺少可用证书配置", "listen", f.ListenPort)
-		return nil, false
-	}
-	tc := tls.Server(conn, cfg)
-	_ = tc.SetReadDeadline(time.Now().Add(10 * time.Second))
-	if err := tc.Handshake(); err != nil {
-		p.record(start, srcIP, f, backend, "TLS握手失败", time.Since(start))
-		p.log.Warn("入口 TLS 握手失败", "listen", f.ListenPort, "ip", srcIP, "err", err)
-		return nil, false
-	}
-	_ = tc.SetReadDeadline(time.Time{})
-	return tc, true
-}
-
-// dialBackend 建立到后端的连接；如规则启用后端 TLS，直接用后端 IP 发起 TLS。
-// 内网 HTTPS 多为自签证书且只有 IP、没有域名，因此跳过服务端证书校验，
-// 只借助 TLS 加密链路；ServerName 设为后端 IP 以兼容要求 SNI 的服务端。
-func (p *Server) dialBackend(f store.Forward, backend string) (net.Conn, error) {
-	if !f.BackendTLS {
-		return net.DialTimeout("tcp", backend, 5*time.Second)
-	}
-	return tls.DialWithDialer(&net.Dialer{Timeout: 5 * time.Second}, "tcp", backend,
-		&tls.Config{ServerName: f.BackendIP, InsecureSkipVerify: true, MinVersion: tls.VersionTLS12}) // #nosec G402 -- 内网 IP + 自签证书场景
+// dialBackend 建立到后端的纯 TCP 连接。port-guard 只做透明转发，
+// 不参与任何应用层加密，TLS 由客户端与后端服务自己负责。
+func (p *Server) dialBackend(backend string) (net.Conn, error) {
+	return net.DialTimeout("tcp", backend, 5*time.Second)
 }
 
 // serve 是单个端口的 Accept 循环。
@@ -342,8 +364,10 @@ func (p *Server) handle(conn net.Conn, f store.Forward) {
 	}
 	backend := net.JoinHostPort(f.BackendIP, strconv.Itoa(f.BackendPort))
 
-	// 1) 白名单/私网：保护名单直接放行，不做攻击判定
+	// 1) 白名单/私网：保护名单直接放行，不做攻击判定。
+	//    但私网来源命中白名单正是"源 IP 透传失效"的 fail-open 特征，需醒目告警。
 	if srcIP != "" && p.cfg.IsProtected(srcIP) {
+		p.checkPassthrough(srcIP, f.ListenPort)
 		p.forward(conn, backend, srcIP, f, start, "白名单放行")
 		return
 	}
@@ -392,16 +416,21 @@ func (p *Server) handle(conn net.Conn, f store.Forward) {
 		}
 	}
 
+	// 5) 每 IP 并发连接上限：防瞬间并发打满后端 MaxStartups（如 SSH 的 10 路限制）。
+	//    仅对走到转发阶段的公网 IP 生效；白名单/地区/封禁/检测拦截已在前面 return。
+	if limit := p.cfg.MaxConnsPerIP(); limit > 0 && srcIP != "" && !p.acquireConn(srcIP, limit) {
+		p.blocked.Add(1)
+		p.record(start, srcIP, f, backend, "并发超限拒绝", time.Since(start))
+		p.log.Warn("代理拒绝：单 IP 并发连接超限", "ip", srcIP, "listen", f.ListenPort, "limit", limit)
+		return
+	}
+	defer p.releaseConn(srcIP)
+
 	p.forward(conn, backend, srcIP, f, start, "转发")
 }
 
 func (p *Server) forward(conn net.Conn, backend string, srcIP string, f store.Forward, start time.Time, action string) {
-	frontend, ok := p.prepareFrontend(conn, f, start, srcIP, backend)
-	if !ok {
-		return
-	}
-	conn = frontend
-	upstream, err := p.dialBackend(f, backend)
+	upstream, err := p.dialBackend(backend)
 	if err != nil {
 		p.record(start, srcIP, f, backend, "后端不可达", time.Since(start))
 		p.log.Warn("转发后端不可达", "listen", f.ListenPort, "backend", backend, "err", err)
@@ -411,7 +440,7 @@ func (p *Server) forward(conn net.Conn, backend string, srcIP string, f store.Fo
 	p.active.Add(1)
 	defer p.active.Add(-1)
 
-	// 连接一建立就写日志，长连接（HTTPS/SSH）也能立刻在页面看到
+	// 连接一建立就写日志，长连接（SSH/RDP）也能立刻在页面看到
 	recID := p.record(start, srcIP, f, backend, action, 0)
 
 	// NoDelay 减少小包延迟（SSH/RDP 交互场景）
@@ -453,25 +482,17 @@ func (p *Server) forward(conn net.Conn, backend string, srcIP string, f store.Fo
 	}
 }
 
-// setNoDelay 对 TCP 连接及 TLS 包装下的底层 TCP 连接关闭 Nagle 算法。
+// setNoDelay 对 TCP 连接关闭 Nagle 算法。
 func setNoDelay(c net.Conn) {
 	if tc, ok := c.(*net.TCPConn); ok {
 		_ = tc.SetNoDelay(true)
-		return
-	}
-	if wrapper, ok := c.(interface{ NetConn() net.Conn }); ok {
-		setNoDelay(wrapper.NetConn())
 	}
 }
 
-// closeWrite 对 TCP 连接及 TLS 包装下的底层 TCP 连接做半关闭。
+// closeWrite 对 TCP 连接做半关闭，让对端读完剩余数据。
 func closeWrite(c net.Conn) {
 	if tc, ok := c.(*net.TCPConn); ok {
 		_ = tc.CloseWrite()
-		return
-	}
-	if wrapper, ok := c.(interface{ NetConn() net.Conn }); ok {
-		closeWrite(wrapper.NetConn())
 	}
 }
 
