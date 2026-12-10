@@ -5,6 +5,7 @@ package proxy
 
 import (
 	"crypto/tls"
+	"errors"
 	"io"
 	"log/slog"
 	"net"
@@ -55,7 +56,9 @@ type Server struct {
 
 	mu        sync.Mutex
 	listeners map[int]net.Listener // listenPort -> listener
-	closed    map[int]bool         // Reload 时标记旧监听器，避免误报日志
+	// tlsCfg 是当前入口 TLS 配置快照。TLS 握手统一放在每条连接自己的 goroutine 中，
+	// Accept 循环只处理纯 TCP，错误语义单一，便于统一做重试与重建。
+	tlsCfg atomic.Pointer[tls.Config]
 	// 转发日志用固定容量环形缓冲，避免每条连接都整体复制切片产生 O(n) 拷贝与 GC 压力。
 	recBuf   [maxConnRecords]ConnRecord
 	recHead  int              // 下一条写入的槽位
@@ -78,8 +81,8 @@ func New(cfg *config.Config, log *slog.Logger, eng *detector.Engine, s *store.St
 		geo = nil
 	}
 	return &Server{cfg: cfg, log: log, eng: eng, geo: geo, store: s,
-		listeners: make(map[int]net.Listener), closed: make(map[int]bool),
-		recIdx: make(map[uint64]int), localBan: make(map[string]int64)}
+		listeners: make(map[int]net.Listener),
+		recIdx:    make(map[uint64]int), localBan: make(map[string]int64)}
 }
 
 // SetGeoDenyHook 设置地区拒绝时的封禁回调（须在 Reload 前调用）。
@@ -168,9 +171,9 @@ func (p *Server) Reload() error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
-	// 关闭所有旧监听器
-	for port, ln := range p.listeners {
-		p.closed[port] = true
+	// 关闭所有旧监听器。serve 循环在 Accept 出错时会比较 p.listeners[port]
+	// 与自身持有的 listener，发现已被替换便安静退出，无需 closed 标记。
+	for _, ln := range p.listeners {
 		_ = ln.Close()
 	}
 	p.listeners = make(map[int]net.Listener)
@@ -184,6 +187,7 @@ func (p *Server) Reload() error {
 	}
 
 	if !p.cfg.ProxyEnabled() {
+		p.tlsCfg.Store(nil)
 		p.running.Store(false)
 		return nil
 	}
@@ -203,20 +207,19 @@ func (p *Server) Reload() error {
 			break
 		}
 	}
+	// 保存配置快照供各连接 goroutine 握手使用；Store(nil) 会清除旧证书配置。
+	p.tlsCfg.Store(tlsCfg)
 	for _, f := range forwards {
-		rawLn, err := net.Listen("tcp", ":"+strconv.Itoa(f.ListenPort))
+		if f.ListenTLS && tlsCfg == nil {
+			p.log.Warn("跳过 TLS 规则：证书不可用", "port", f.ListenPort)
+			continue
+		}
+		// 统一监听纯 TCP：TLS 握手在每条连接的 goroutine 里完成，
+		// Accept 循环只面对纯 TCP 错误，重建逻辑无需区分监听器类型。
+		ln, err := net.Listen("tcp", ":"+strconv.Itoa(f.ListenPort))
 		if err != nil {
 			p.log.Warn("转发监听失败", "port", f.ListenPort, "err", err)
 			continue
-		}
-		var ln net.Listener = rawLn
-		if f.ListenTLS {
-			if tlsCfg == nil {
-				_ = rawLn.Close()
-				p.log.Warn("跳过 TLS 规则：证书不可用", "port", f.ListenPort)
-				continue
-			}
-			ln = tls.NewListener(rawLn, tlsCfg)
 		}
 		p.listeners[f.ListenPort] = ln
 		p.log.Info("转发监听已启动", "listen", f.ListenPort,
@@ -239,16 +242,19 @@ func (p *Server) loadTLSConfig() (*tls.Config, error) {
 }
 
 // prepareFrontend 完成入口侧 TLS 握手。非 TLS 规则原样返回连接。
+// 握手在连接自己的 goroutine 内完成并带超时：单个畸形/空握手只影响该连接，
+// 不会累积占用 Accept 循环的资源。
 func (p *Server) prepareFrontend(conn net.Conn, f store.Forward, start time.Time, srcIP, backend string) (net.Conn, bool) {
 	if !f.ListenTLS {
 		return conn, true
 	}
-	tc, ok := conn.(*tls.Conn)
-	if !ok {
+	cfg := p.tlsCfg.Load()
+	if cfg == nil {
 		p.record(start, srcIP, f, backend, "TLS配置错误", time.Since(start))
-		p.log.Warn("TLS 规则收到非 TLS 连接", "listen", f.ListenPort)
+		p.log.Warn("TLS 规则缺少可用证书配置", "listen", f.ListenPort)
 		return nil, false
 	}
+	tc := tls.Server(conn, cfg)
 	_ = tc.SetReadDeadline(time.Now().Add(10 * time.Second))
 	if err := tc.Handshake(); err != nil {
 		p.record(start, srcIP, f, backend, "TLS握手失败", time.Since(start))
@@ -270,20 +276,59 @@ func (p *Server) dialBackend(f store.Forward, backend string) (net.Conn, error) 
 		&tls.Config{ServerName: f.BackendIP, InsecureSkipVerify: true, MinVersion: tls.VersionTLS12}) // #nosec G402 -- 内网 IP + 自签证书场景
 }
 
+// serve 是单个端口的 Accept 循环。
+// 关键：Accept 出错不再直接退出——临时错误退避重试，意外中断则尝试重建监听器，
+// 避免一次异常就让转发端口永久失效（表现为 telnet 不通、页面不再产生日志）。
 func (p *Server) serve(ln net.Listener, f store.Forward) {
+	backoff := 10 * time.Millisecond
 	for {
 		conn, err := ln.Accept()
 		if err != nil {
+			// Reload/Stop 已用新 listener 替换本端口时，本次退出是预期行为。
 			p.mu.Lock()
-			expected := p.closed[f.ListenPort]
+			current := p.listeners[f.ListenPort]
 			p.mu.Unlock()
-			if !expected && p.running.Load() {
-				p.log.Warn("转发监听结束", "port", f.ListenPort, "err", err)
+			if current != ln {
+				return
 			}
+			var ne net.Error
+			if errors.As(err, &ne) && ne.Temporary() {
+				p.log.Warn("转发监听暂时性错误，稍后重试", "port", f.ListenPort, "err", err)
+				time.Sleep(backoff)
+				if backoff < time.Second {
+					backoff *= 2
+				}
+				continue
+			}
+			p.log.Warn("转发监听异常中断，尝试重建", "port", f.ListenPort, "err", err)
+			p.rebuild(ln, f)
 			return
 		}
+		backoff = 10 * time.Millisecond
 		go p.handle(conn, f)
 	}
+}
+
+// rebuild 在某个监听器意外中断后重建同一端口的监听，并让新的 serve 循环接管。
+func (p *Server) rebuild(old net.Listener, f store.Forward) {
+	_ = old.Close()
+	p.mu.Lock()
+	if p.listeners[f.ListenPort] != old {
+		p.mu.Unlock()
+		return // Reload/Stop 期间已被替换，交给新循环处理
+	}
+	ln, err := net.Listen("tcp", ":"+strconv.Itoa(f.ListenPort))
+	if err != nil {
+		delete(p.listeners, f.ListenPort)
+		p.running.Store(len(p.listeners) > 0)
+		p.mu.Unlock()
+		p.log.Error("重建转发监听失败", "port", f.ListenPort, "err", err)
+		return
+	}
+	p.listeners[f.ListenPort] = ln
+	p.mu.Unlock()
+	p.log.Info("转发监听已重建", "listen", f.ListenPort)
+	go p.serve(ln, f)
 }
 
 func (p *Server) handle(conn net.Conn, f store.Forward) {
@@ -500,8 +545,7 @@ func (p *Server) ClearRecords() {
 func (p *Server) Stop() {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	for port, ln := range p.listeners {
-		p.closed[port] = true
+	for _, ln := range p.listeners {
 		_ = ln.Close()
 	}
 	p.listeners = make(map[int]net.Listener)

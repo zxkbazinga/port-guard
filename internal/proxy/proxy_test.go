@@ -542,3 +542,233 @@ func TestTLSListenerTermination(t *testing.T) {
 		t.Fatalf("TLS 终结回声不符: %q", string(buf[:n]))
 	}
 }
+
+// TestTLSListenerSurvivesBadHandshake 验证把 TLS 握手移到连接 goroutine 后，
+// 畸形握手与"连上不发 ClientHello"的连接都不会影响其他连接的转发。
+// 这类探测流量是攻击场景的常见伴生物，不能让监听端口因此"假死"。
+func TestTLSListenerSurvivesBadHandshake(t *testing.T) {
+	cfg, s, eng, log := testSetup(t)
+	backendPort := freePort(t)
+	listenPort := freePort(t)
+
+	certFile, keyFile := writeTestCert(t, t.TempDir())
+	if err := cfg.Update(map[string]any{"tls_cert_file": certFile, "tls_key_file": keyFile}); err != nil {
+		t.Fatal(err)
+	}
+
+	// 后端是普通 TCP echo（入口 TLS 终结后以明文回源）。
+	bl, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", backendPort))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer bl.Close()
+	go func() {
+		for {
+			c, e := bl.Accept()
+			if e != nil {
+				return
+			}
+			go func() {
+				defer c.Close()
+				buf := make([]byte, 128)
+				n, _ := c.Read(buf)
+				_, _ = c.Write(buf[:n])
+			}()
+		}
+	}()
+
+	_ = s.UpsertForward(store.Forward{
+		ListenPort: listenPort, BackendIP: "127.0.0.1", BackendPort: backendPort,
+		Protocol: "tcp", Enabled: true, ListenTLS: true,
+	})
+	p := New(cfg, log, eng, s)
+	if err := p.Reload(); err != nil {
+		t.Fatal(err)
+	}
+	defer p.Stop()
+
+	addr := fmt.Sprintf("127.0.0.1:%d", listenPort)
+
+	// 1) telnet / 端口扫描常见行为：连上后什么都不发，保持连接不放。
+	stalled, err := net.DialTimeout("tcp", addr, 2*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stalled.Close()
+	time.Sleep(100 * time.Millisecond) // 让 Accept 取走该连接并进入握手
+
+	// 2) 畸形握手：发送非 TLS 明文后立即断开。
+	bad, err := net.DialTimeout("tcp", addr, 2*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = bad.Write([]byte("GET / HTTP/1.1\r\nHost: x\r\n\r\n"))
+	_ = bad.Close()
+
+	// 3) 正常 HTTPS 客户端仍应完成握手并被转发。
+	conn, err := tls.DialWithDialer(&net.Dialer{Timeout: 2 * time.Second}, "tcp", addr,
+		&tls.Config{InsecureSkipVerify: true, MinVersion: tls.VersionTLS12})
+	if err != nil {
+		t.Fatalf("畸形/空握手后监听端口应仍然可用，实际连接失败: %v", err)
+	}
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(2 * time.Second))
+	fmt.Fprint(conn, "still-alive")
+	buf := make([]byte, 128)
+	n, err := conn.Read(buf)
+	if err != nil {
+		t.Fatalf("转发失败: %v", err)
+	}
+	if string(buf[:n]) != "still-alive" {
+		t.Fatalf("回声不符: %q", string(buf[:n]))
+	}
+}
+
+// fatalAcceptError 模拟一次非临时 Accept 故障。
+type fatalAcceptError struct{}
+
+func (fatalAcceptError) Error() string { return "simulated accept failure" }
+
+// failOnceListener 在第一次 Accept 时返回致命错误，之后恢复正常。
+type failOnceListener struct {
+	net.Listener
+	failed bool
+}
+
+func (l *failOnceListener) Accept() (net.Conn, error) {
+	if !l.failed {
+		l.failed = true
+		return nil, fatalAcceptError{}
+	}
+	return l.Listener.Accept()
+}
+
+// TestServeRebuildsAfterAcceptError 验证 Accept 遇到非临时错误后端口会自动重建，
+// 而不是像旧实现那样直接退出、让端口永久失效。
+func TestServeRebuildsAfterAcceptError(t *testing.T) {
+	cfg, s, eng, log := testSetup(t)
+	port := freePort(t)
+
+	realLn, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", port))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer realLn.Close()
+
+	flaky := &failOnceListener{Listener: realLn}
+	p := New(cfg, log, eng, s)
+	f := store.Forward{ListenPort: port, BackendIP: "127.0.0.1", BackendPort: 1}
+	p.mu.Lock()
+	p.listeners[port] = flaky
+	p.mu.Unlock()
+
+	go p.serve(flaky, f)
+	defer func() {
+		p.mu.Lock()
+		for lnPort, ln := range p.listeners {
+			_ = ln.Close()
+			delete(p.listeners, lnPort)
+		}
+		p.mu.Unlock()
+	}()
+
+	// 等 serve 检测到错误并重建监听器。
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		p.mu.Lock()
+		cur := p.listeners[port]
+		p.mu.Unlock()
+		if cur != flaky {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	p.mu.Lock()
+	cur := p.listeners[port]
+	p.mu.Unlock()
+	if cur == flaky {
+		t.Fatal("Accept 出错后监听器未被重建")
+	}
+
+	// 重建后的端口应能接受连接（后端 1 端口不可达，但 total 会计数）。
+	conn, err := net.DialTimeout("tcp", fmt.Sprintf("127.0.0.1:%d", port), 2*time.Second)
+	if err != nil {
+		t.Fatalf("重建后端口应可连接: %v", err)
+	}
+	_ = conn.Close()
+
+	deadline = time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if p.Stats()["total"].(uint64) >= 1 {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatal("重建后的连接未被转发处理")
+}
+
+// temporaryAcceptError 模拟临时性 Accept 错误（如文件描述符瞬时不足）。
+type temporaryAcceptError struct{}
+
+func (temporaryAcceptError) Error() string   { return "temporary accept error" }
+func (temporaryAcceptError) Temporary() bool { return true }
+func (temporaryAcceptError) Timeout() bool   { return false }
+
+// flakyListener 在前 remaining 次 Accept 时返回临时错误，之后恢复正常。
+type flakyListener struct {
+	net.Listener
+	remaining int
+}
+
+func (l *flakyListener) Accept() (net.Conn, error) {
+	if l.remaining > 0 {
+		l.remaining--
+		return nil, temporaryAcceptError{}
+	}
+	return l.Listener.Accept()
+}
+
+// TestServeRetriesTemporaryAcceptError 验证临时性 Accept 错误会退避重试，
+// 而不是让端口永久失效。
+func TestServeRetriesTemporaryAcceptError(t *testing.T) {
+	cfg, s, eng, log := testSetup(t)
+	port := freePort(t)
+
+	realLn, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", port))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer realLn.Close()
+
+	flaky := &flakyListener{Listener: realLn, remaining: 2}
+	p := New(cfg, log, eng, s)
+	f := store.Forward{ListenPort: port, BackendIP: "127.0.0.1", BackendPort: 1}
+	p.mu.Lock()
+	p.listeners[port] = flaky
+	p.mu.Unlock()
+
+	go p.serve(flaky, f)
+	defer func() {
+		p.mu.Lock()
+		for lnPort, ln := range p.listeners {
+			_ = ln.Close()
+			delete(p.listeners, lnPort)
+		}
+		p.mu.Unlock()
+	}()
+
+	conn, err := net.DialTimeout("tcp", fmt.Sprintf("127.0.0.1:%d", port), 2*time.Second)
+	if err != nil {
+		t.Fatalf("临时错误后端口应仍可连接: %v", err)
+	}
+	_ = conn.Close()
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if p.Stats()["total"].(uint64) >= 1 {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatal("临时错误重试后连接未被转发处理")
+}
