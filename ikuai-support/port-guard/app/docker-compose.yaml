@@ -26,7 +26,11 @@ services:
         max-size: "10m"
         max-file: "3"
     networks:
-      - doc_app_default
+      doc_app_default:
+        # 固定容器 IP：爱快端口映射的「内网目标」须指向容器 IP 才能透传公网源地址，
+        # 容器 IP 一旦随重建变化，映射就会失效。固定后只在首次部署/迁移时核对一次映射。
+        # 注意：此地址须落在 doc_app_default 的 subnet 内；若爱快调整了该网络的网段，需同步修改。
+        ipv4_address: 172.18.20.100
     labels:
       createdBy: "Port Guard"
 

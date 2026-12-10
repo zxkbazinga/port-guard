@@ -28,15 +28,21 @@
 
 <div id="banModal" class="modal" style="display:none">
   <div class="modal-card">
-    <h2>手工封禁 IP</h2>
-    <label>源 IP<input id="banIP" placeholder="1.2.3.4"></label>
-    <label>封禁时长（分钟，留空用默认值）<input id="banMinutes" type="number" placeholder="30"></label>
-    <label>原因<input id="banReason" placeholder="手工封禁"></label>
-    <div class="modal-actions">
+    <div class="modal-head">
+      <span class="modal-icon">⊘</span>
+      <h2>手工封禁 IP</h2>
+      <button type="button" class="modal-close" onclick="hideBanModal()" title="关闭">×</button>
+    </div>
+    <div class="modal-body">
+      <label>源 IP<input id="banIP" placeholder="1.2.3.4"></label>
+      <label>封禁时长（分钟，留空用默认值）<input id="banMinutes" type="number" placeholder="30"></label>
+      <label>原因<input id="banReason" placeholder="手工封禁"></label>
+    </div>
+    <div class="modal-foot">
+      <p id="banResult" class="hint"></p>
       <button class="btn" onclick="hideBanModal()">取消</button>
       <button class="primary" onclick="submitBan()">确认封禁</button>
     </div>
-    <p id="banResult" class="hint"></p>
   </div>
 </div>
 

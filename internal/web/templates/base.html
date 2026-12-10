@@ -9,14 +9,17 @@
 </head>
 <body>
 <header class="topbar">
-  <div class="brand"><span class="shield">◈</span> Port Guard <small>爱快端口映射防护</small></div>
+  <div class="brand">
+    <span class="shield"><svg viewBox="0 0 24 24" fill="none" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><path d="m9 12 2 2 4-4"/></svg></span>
+    Port Guard <small>爱快端口映射防护</small>
+  </div>
   <nav>
-    <a href="/" class="{{if eq .Title "概览"}}active{{end}}">概览</a>
-    <a href="/events" class="{{if eq .Title "事件日志"}}active{{end}}">事件日志</a>
-    <a href="/bans" class="{{if eq .Title "封禁管理"}}active{{end}}">封禁管理</a>
-    <a href="/proxy" class="{{if eq .Title "转发代理"}}active{{end}}">转发代理</a>
-    <a href="/config" class="{{if eq .Title "系统配置"}}active{{end}}">系统配置</a>
-    <a href="/logout" class="muted">退出</a>
+    <a href="/" class="{{if eq .Title "概览"}}active{{end}}"><svg viewBox="0 0 24 24" fill="none" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/></svg>概览</a>
+    <a href="/events" class="{{if eq .Title "事件日志"}}active{{end}}"><svg viewBox="0 0 24 24" fill="none" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><line x1="8" y1="6" x2="21" y2="6"/><line x1="8" y1="12" x2="21" y2="12"/><line x1="8" y1="18" x2="21" y2="18"/><circle cx="4" cy="6" r="1" fill="currentColor" stroke="none"/><circle cx="4" cy="12" r="1" fill="currentColor" stroke="none"/><circle cx="4" cy="18" r="1" fill="currentColor" stroke="none"/></svg>事件日志</a>
+    <a href="/bans" class="{{if eq .Title "封禁管理"}}active{{end}}"><svg viewBox="0 0 24 24" fill="none" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><line x1="5.6" y1="5.6" x2="18.4" y2="18.4"/></svg>封禁管理</a>
+    <a href="/proxy" class="{{if eq .Title "转发代理"}}active{{end}}"><svg viewBox="0 0 24 24" fill="none" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 7h6l4 5-4 5H4M14 12h6M17 9l3 3-3 3"/></svg>转发代理</a>
+    <a href="/config" class="{{if eq .Title "系统配置"}}active{{end}}"><svg viewBox="0 0 24 24" fill="none" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .34 1.87l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.7 1.7 0 0 0-1.87-.34 1.7 1.7 0 0 0-1.03 1.56V21a2 2 0 1 1-4 0v-.09a1.7 1.7 0 0 0-1.1-1.56 1.7 1.7 0 0 0-1.87.34l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.7 1.7 0 0 0 .34-1.87 1.7 1.7 0 0 0-1.56-1.03H3a2 2 0 1 1 0-4h.09a1.7 1.7 0 0 0 1.56-1.1 1.7 1.7 0 0 0-.34-1.87L4.25 7.1a2 2 0 1 1 2.83-2.83l.06.06a1.7 1.7 0 0 0 1.87.34H9a1.7 1.7 0 0 0 1-1.56V3a2 2 0 1 1 4 0v.09a1.7 1.7 0 0 0 1.1 1.56 1.7 1.7 0 0 0 1.87-.34l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.7 1.7 0 0 0-.34 1.87V9a1.7 1.7 0 0 0 1.56 1h.09a2 2 0 1 1 0 4H21a1.7 1.7 0 0 0-1.6 1z"/></svg>系统配置</a>
+    <a href="/logout" class="muted"><svg viewBox="0 0 24 24" fill="none" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4M16 17l5-5-5-5M21 12H9"/></svg>退出</a>
   </nav>
 </header>
 <main class="container">{{end}}
